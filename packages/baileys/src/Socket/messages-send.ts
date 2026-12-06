@@ -694,7 +694,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		// scope: it commits atomically per encrypt and naturally serializes
 		// against inbound decrypts on the same wireJid.
 		await (async () => {
-			const mediaType = getMediaType(message)
+			const mediaType = getMediaType(normalizeMessageContent(message) || message)
 			if (mediaType) {
 				extraAttrs['mediatype'] = mediaType
 			}
