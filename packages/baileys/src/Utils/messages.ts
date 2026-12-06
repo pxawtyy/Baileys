@@ -629,6 +629,7 @@ export const generateWAMessageContent = async (
 			if (soundEmoji) {
 				stickerResult.stickerMessage.soundEmoji = Buffer.from(soundEmoji, 'utf8')
 			}
+
 			stickerResult.stickerMessage.audio = audioResult.audioMessage
 			m = { soundStickerMessage: { message: stickerResult } }
 		} else {
