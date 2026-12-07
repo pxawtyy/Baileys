@@ -230,6 +230,21 @@ export type AnyMediaMessageContent = (
 		albumParentKey?: WAMessageKey
 	}
 
+export type StickerPackItem = {
+	data: WAMediaUpload
+	emojis?: string[]
+	accessibilityLabel?: string
+}
+
+export type StickerPack = {
+	stickers: StickerPackItem[]
+	cover: WAMediaUpload
+	name: string
+	publisher: string
+	description?: string
+	packId?: string
+}
+
 export type ButtonReplyInfo = {
 	displayText: string
 	id: string
@@ -299,6 +314,9 @@ export type AnyRegularMessageContent = (
 			businessOwnerJid?: string
 			body?: string
 			footer?: string
+	  }
+	| {
+			stickerPack: StickerPack
 	  }
 	| SharePhoneNumber
 	| RequestPhoneNumber

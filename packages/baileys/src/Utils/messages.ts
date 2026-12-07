@@ -1,6 +1,7 @@
 import { Boom } from '@hapi/boom'
 import { randomBytes } from 'crypto'
 import { promises as fs } from 'fs'
+import { gzipSync } from 'zlib'
 import { proto } from 'protococktail'
 import { type Transform } from 'stream'
 import {
@@ -39,8 +40,11 @@ import {
 	getAudioDuration,
 	getAudioWaveform,
 	getRawMediaUploadData,
+	getStream,
+	toBuffer,
 	type MediaDownloadOptions
 } from './messages-media'
+import { getImageProcessingLibrary } from './media-image'
 import { registerNewsletterMediaHandle } from './newsletter-media'
 import { shouldIncludeReportingToken } from './reporting-utils'
 
@@ -409,6 +413,255 @@ function hasOptionalProperty<T, K extends PropertyKey>(obj: T, key: K): obj is W
 	return typeof obj === 'object' && obj !== null && key in obj && (obj as any)[key] !== null
 }
 
+const isWebPBuffer = (buf: Buffer) =>
+	buf.length >= 12 &&
+	buf[0] === 0x52 &&
+	buf[1] === 0x49 &&
+	buf[2] === 0x46 &&
+	buf[3] === 0x46 &&
+	buf[8] === 0x57 &&
+	buf[9] === 0x45 &&
+	buf[10] === 0x42 &&
+	buf[11] === 0x50
+
+const isAnimatedWebP = (buf: Buffer) => buf.includes(Buffer.from('ANIM'))
+
+const CRC32_TABLE = (() => {
+	const table = new Uint32Array(256)
+	for (let i = 0; i < 256; i++) {
+		let c = i
+		for (let k = 0; k < 8; k++) {
+			c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+		}
+		table[i] = c >>> 0
+	}
+	return table
+})()
+
+const crc32 = (buf: Buffer | Uint8Array) => {
+	let crc = 0xffffffff
+	for (let i = 0; i < buf.length; i++) {
+		crc = CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8)
+	}
+	return (crc ^ 0xffffffff) >>> 0
+}
+
+const buildStoreZip = (files: Record<string, Uint8Array>): Buffer => {
+	const localParts: Buffer[] = []
+	const centralParts: Buffer[] = []
+	let offset = 0
+	let count = 0
+
+	for (const [name, data] of Object.entries(files)) {
+		const nameBuf = Buffer.from(name, 'utf8')
+		const dataBuf = Buffer.from(data)
+		const checksum = crc32(dataBuf)
+
+		const localHeader = Buffer.alloc(30)
+		localHeader.writeUInt32LE(0x04034b50, 0)
+		localHeader.writeUInt16LE(20, 4)
+		localHeader.writeUInt16LE(0, 6)
+		localHeader.writeUInt16LE(0, 8)
+		localHeader.writeUInt16LE(0, 10)
+		localHeader.writeUInt16LE(0, 12)
+		localHeader.writeUInt32LE(checksum, 14)
+		localHeader.writeUInt32LE(dataBuf.length, 18)
+		localHeader.writeUInt32LE(dataBuf.length, 22)
+		localHeader.writeUInt16LE(nameBuf.length, 26)
+		localHeader.writeUInt16LE(0, 28)
+
+		localParts.push(localHeader, nameBuf, dataBuf)
+
+		const centralHeader = Buffer.alloc(46)
+		centralHeader.writeUInt32LE(0x02014b50, 0)
+		centralHeader.writeUInt16LE(20, 4)
+		centralHeader.writeUInt16LE(20, 6)
+		centralHeader.writeUInt16LE(0, 8)
+		centralHeader.writeUInt16LE(0, 10)
+		centralHeader.writeUInt16LE(0, 12)
+		centralHeader.writeUInt16LE(0, 14)
+		centralHeader.writeUInt32LE(checksum, 16)
+		centralHeader.writeUInt32LE(dataBuf.length, 20)
+		centralHeader.writeUInt32LE(dataBuf.length, 24)
+		centralHeader.writeUInt16LE(nameBuf.length, 28)
+		centralHeader.writeUInt16LE(0, 30)
+		centralHeader.writeUInt16LE(0, 32)
+		centralHeader.writeUInt16LE(0, 34)
+		centralHeader.writeUInt16LE(0, 36)
+		centralHeader.writeUInt32LE(0, 38)
+		centralHeader.writeUInt32LE(offset, 42)
+
+		centralParts.push(centralHeader, nameBuf)
+		offset += localHeader.length + nameBuf.length + dataBuf.length
+		count++
+	}
+
+	const centralSize = centralParts.reduce((acc, b) => acc + b.length, 0)
+	const eocd = Buffer.alloc(22)
+	eocd.writeUInt32LE(0x06054b50, 0)
+	eocd.writeUInt16LE(0, 4)
+	eocd.writeUInt16LE(0, 6)
+	eocd.writeUInt16LE(count, 8)
+	eocd.writeUInt16LE(count, 10)
+	eocd.writeUInt32LE(centralSize, 12)
+	eocd.writeUInt32LE(offset, 16)
+	eocd.writeUInt16LE(0, 20)
+
+	return Buffer.concat([...localParts, ...centralParts, eocd])
+}
+
+export async function prepareStickerPackMessage(
+	stickerPack: {
+		stickers: Array<{ data: WAMediaUpload; emojis?: string[]; accessibilityLabel?: string }>
+		cover: WAMediaUpload
+		name: string
+		publisher: string
+		description?: string
+		packId?: string
+	},
+	options: MessageContentGenerationOptions
+) {
+	const { stickers, name, publisher, packId, description } = stickerPack
+	if (stickers.length > 60) {
+		throw new Boom('Sticker pack exceeds the maximum limit of 60 stickers', { statusCode: 400 })
+	}
+	if (stickers.length === 0) {
+		throw new Boom('Sticker pack must contain at least one sticker', { statusCode: 400 })
+	}
+
+	const stickerPackIdValue = packId || generateMessageIDV2()
+	const lib = await getImageProcessingLibrary()
+	const stickerData: Record<string, Uint8Array> = {}
+
+	const stickerPromises = stickers.map(async (s, i) => {
+		const { stream } = await getStream(s.data)
+		const buffer = await toBuffer(stream)
+		let finalBuffer: Buffer
+		let isAnimated = false
+		let isLottie = false
+		let mimetype = 'image/webp'
+		let extension = '.webp'
+
+		const isGzip = buffer.length > 2 && buffer[0] === 0x1f && buffer[1] === 0x8b
+		const isRawJson = buffer.length > 0 && buffer[0] === 0x7b
+
+		if (isGzip) {
+			finalBuffer = buffer
+			isLottie = true
+			mimetype = 'application/was'
+			extension = '.was'
+		} else if (isRawJson) {
+			finalBuffer = Buffer.from(gzipSync(buffer))
+			isLottie = true
+			mimetype = 'application/was'
+			extension = '.was'
+		} else if (isWebPBuffer(buffer)) {
+			finalBuffer = buffer
+			isAnimated = isAnimatedWebP(buffer)
+		} else if (lib && 'sharp' in lib && lib.sharp) {
+			finalBuffer = await lib.sharp.default(buffer)
+				.resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+				.webp()
+				.toBuffer()
+			isAnimated = false
+		} else {
+			throw new Boom('No image processing library available for sticker conversion.')
+		}
+
+		if (finalBuffer.length > 1024 * 1024) {
+			throw new Boom(`Sticker at index ${i} exceeds 1MB`, { statusCode: 400 })
+		}
+
+		const hash = sha256(Buffer.from(finalBuffer)).toString('base64').replace(/\//g, '-')
+		const fileName = `${hash}${extension}`
+		stickerData[fileName] = new Uint8Array(finalBuffer)
+
+		const metadata: proto.Message.StickerPackMessage.ISticker = {
+			fileName,
+			mimetype,
+			isAnimated,
+			emojis: s.emojis || [],
+			accessibilityLabel: s.accessibilityLabel
+		}
+		if (isLottie) metadata.isLottie = true
+		return metadata
+	})
+
+	const stickerMetadata = await Promise.all(stickerPromises)
+	const trayIconFileName = `${stickerPackIdValue}.png`
+	const { stream: coverStream } = await getStream(stickerPack.cover)
+	const coverBuffer = await toBuffer(coverStream)
+	let coverPngBuffer: Buffer
+
+	if (lib && 'sharp' in lib && lib.sharp) {
+		coverPngBuffer = await lib.sharp.default(coverBuffer)
+			.resize(96, 96, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+			.png()
+			.toBuffer()
+	} else {
+		throw new Boom('Sharp is required for cover conversion.')
+	}
+
+	stickerData[trayIconFileName] = new Uint8Array(coverPngBuffer)
+	const zipBuffer = buildStoreZip(stickerData)
+
+	const stickerPackUpload = await encryptedStream(zipBuffer, 'sticker-pack', {
+		logger: options.logger,
+		opts: options.options
+	})
+	const stickerPackUploadResult = await options.upload(stickerPackUpload.encFilePath, {
+		fileEncSha256B64: stickerPackUpload.fileEncSha256.toString('base64'),
+		mediaType: 'sticker-pack',
+		timeoutMs: options.mediaUploadTimeoutMs
+	})
+
+	await fs.unlink(stickerPackUpload.encFilePath)
+
+	const stickerPackMessage: proto.Message.IStickerPackMessage = {
+		name,
+		publisher,
+		stickerPackId: stickerPackIdValue,
+		packDescription: description,
+		stickerPackOrigin: WAProto.Message.StickerPackMessage.StickerPackOrigin.USER_CREATED,
+		stickerPackSize: zipBuffer.length,
+		stickers: stickerMetadata,
+		fileSha256: stickerPackUpload.fileSha256,
+		fileEncSha256: stickerPackUpload.fileEncSha256,
+		mediaKey: stickerPackUpload.mediaKey,
+		directPath: stickerPackUploadResult.directPath,
+		fileLength: stickerPackUpload.fileLength,
+		mediaKeyTimestamp: unixTimestampSeconds(),
+		trayIconFileName
+	}
+
+	try {
+		const thumbnailBuffer = await lib.sharp.default(coverBuffer).resize(252, 252).jpeg().toBuffer()
+		const thumbUpload = await encryptedStream(thumbnailBuffer, 'thumbnail-sticker-pack', {
+			logger: options.logger,
+			opts: options.options
+		})
+		const thumbUploadResult = await options.upload(thumbUpload.encFilePath, {
+			fileEncSha256B64: thumbUpload.fileEncSha256.toString('base64'),
+			mediaType: 'thumbnail-sticker-pack',
+			timeoutMs: options.mediaUploadTimeoutMs
+		})
+		await fs.unlink(thumbUpload.encFilePath)
+
+		Object.assign(stickerPackMessage, {
+			thumbnailDirectPath: thumbUploadResult.directPath,
+			thumbnailSha256: thumbUpload.fileSha256,
+			thumbnailEncSha256: thumbUpload.fileEncSha256,
+			thumbnailHeight: 252,
+			thumbnailWidth: 252,
+			imageDataHash: sha256(thumbnailBuffer).toString('base64')
+		})
+	} catch (e) {
+		options.logger?.warn?.(`Thumbnail generation failed: ${e}`)
+	}
+
+	return { stickerPackMessage }
+}
+
 export const generateWAMessageContent = async (
 	message: AnyMessageContent,
 	options: MessageContentGenerationOptions
@@ -622,6 +875,8 @@ export const generateWAMessageContent = async (
 				m.pollCreationMessage = pollCreationMessage
 			}
 		}
+	} else if (hasNonNullishProperty(message, 'stickerPack')) {
+		m = await prepareStickerPackMessage(message.stickerPack, options)
 	} else if (hasNonNullishProperty(message, 'album')) {
 		m.albumMessage = {
 			expectedImageCount: message.album.expectedImageCount,
