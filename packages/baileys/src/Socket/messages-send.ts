@@ -1070,10 +1070,6 @@ export const makeMessagesSocket = (
 		await (async () => {
 			const associationType = message.messageContextInfo?.messageAssociation?.associationType
 			const trackParentAck = !isRetryResend && !additionalAttributes?.edit && !newsletterMutation
-			const mediaType = getMediaType(normalizeMessageContent(message) || message)
-			if (mediaType) {
-				extraAttrs['mediatype'] = mediaType
-			}
 			if (isNewsletter) {
 				const originalPayload = getNewsletterMediaPayload(normalizeMessageContent(message) ?? message)
 				const patched =
