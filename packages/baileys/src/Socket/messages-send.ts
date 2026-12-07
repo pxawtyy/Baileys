@@ -885,7 +885,7 @@ export const makeMessagesSocket = (
 			}
 
 			const mediaType = getMediaType(
-				message.pollCreationOptionImageMessage
+				message.pollCreationOptionImageMessage || message.soundStickerMessage
 					? (normalizeMessageContent(message) ?? message)
 					: (message.associatedChildMessage?.message ?? message)
 			)
@@ -1510,7 +1510,7 @@ export const makeMessagesSocket = (
 			return 'contact_array'
 		} else if (message.liveLocationMessage) {
 			return 'livelocation'
-		} else if (message.stickerMessage) {
+		} else if (message.stickerMessage || message.soundStickerMessage) {
 			return 'sticker'
 		} else if (message.stickerPackMessage) {
 			return 'sticker_pack'
