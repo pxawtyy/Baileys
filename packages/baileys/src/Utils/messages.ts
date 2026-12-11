@@ -950,6 +950,34 @@ export const generateWAMessageContent = async (
 		}
 	} else if (hasNonNullishProperty(message, 'stickerPack')) {
 		m = await prepareStickerPackMessage(message.stickerPack, options)
+	} else if (hasNonNullishProperty(message, 'sticker') && hasNonNullishProperty(message, 'audio')) {
+		const stickerMsgInput: AnyMediaMessageContent = {
+			sticker: message.sticker,
+			...(message.isAnimated !== undefined ? { isAnimated: message.isAnimated } : {}),
+			...(message.width !== undefined ? { width: message.width } : {}),
+			...(message.height !== undefined ? { height: message.height } : {}),
+			...(message.mimetype !== undefined ? { mimetype: message.mimetype } : {})
+		}
+		const audioMsgInput: AnyMediaMessageContent = {
+			audio: message.audio,
+			mimetype: (message as { audioMimetype?: string }).audioMimetype || 'audio/ogg; codecs=opus'
+		}
+		const [stickerResult, audioResult] = await Promise.all([
+			prepareWAMessageMedia(stickerMsgInput, options),
+			prepareWAMessageMedia(audioMsgInput, options)
+		])
+		if (stickerResult.stickerMessage && audioResult.audioMessage) {
+			stickerResult.stickerMessage.premium = 0
+			const soundEmoji = (message as { soundEmoji?: string }).soundEmoji
+			if (soundEmoji) {
+				stickerResult.stickerMessage.emojis = soundEmoji
+			}
+
+			stickerResult.stickerMessage.audioMessage = audioResult.audioMessage
+			m = { audioStickerMessage: { message: stickerResult } }
+		} else {
+			m = stickerResult
+		}
 	} else if (hasNonNullishProperty(message, 'album')) {
 		m.albumMessage = {
 			expectedImageCount: message.album.expectedImageCount,
